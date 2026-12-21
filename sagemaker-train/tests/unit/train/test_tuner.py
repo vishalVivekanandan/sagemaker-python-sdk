@@ -1138,3 +1138,161 @@ class TestHyperparameterTunerTagInheritance:
         parameter = ParameterString(name="TagValue")
 
         assert _to_boto_tag(parameter) is parameter
+
+
+class TestMultiTrainerTuningJobDefinitions:
+    """Tests for tuners built with ``create()`` or ``model_trainer_name``.
+
+    These tuners keep their trainers in ``model_trainer_dict`` and must send one
+    ``TrainingJobDefinitions`` entry per trainer, each with its own name, objective,
+    ranges, static hyperparameters and metric definitions.
+    """
+
+    def _create_trainer(self, name):
+        trainer = _create_mock_model_trainer()
+        trainer.training_image = f"{name}-image:latest"
+        return trainer
+
+    def _create_multi_trainer_tuner(self):
+        return HyperparameterTuner.create(
+            model_trainer_dict={"a": self._create_trainer("a"), "b": self._create_trainer("b")},
+            objective_metric_name_dict={"a": "acc_a", "b": "acc_b"},
+            hyperparameter_ranges_dict={
+                "a": {"learning_rate": ContinuousParameter(0.001, 0.1)},
+                "b": {"batch_size": IntegerParameter(32, 256)},
+            },
+            metric_definitions_dict={
+                "a": [{"Name": "acc_a", "Regex": "acc_a=(.*)"}],
+                "b": [{"Name": "acc_b", "Regex": "acc_b=(.*)"}],
+            },
+            max_jobs=2,
+        )
+
+    def _tune(self, tuner, inputs=None):
+        with patch("sagemaker.train.tuner.HyperParameterTuningJob") as mock_tuning_job:
+            tuner.tune(inputs=inputs, wait=False)
+        return mock_tuning_job.create.call_args.kwargs
+
+    def test_create_sends_one_definition_per_trainer(self):
+        """Test ``create()`` tuners send ``training_job_definitions`` instead of crashing."""
+        from sagemaker.core.utils.utils import serialize
+
+        request = self._tune(self._create_multi_trainer_tuner())
+
+        assert "training_job_definition" not in request
+        definition_a, definition_b = request["training_job_definitions"]
+
+        assert definition_a.definition_name == "a"
+        assert definition_a.algorithm_specification.training_image == "a-image:latest"
+        assert definition_a.tuning_objective.type == "Maximize"
+        assert definition_a.tuning_objective.metric_name == "acc_a"
+        assert definition_a.hyper_parameter_ranges.continuous_parameter_ranges[0].name == (
+            "learning_rate"
+        )
+        assert definition_a.static_hyper_parameters == {"batch_size": "32", "optimizer": "adam"}
+        assert definition_a.algorithm_specification.metric_definitions[0].name == "acc_a"
+
+        assert definition_b.definition_name == "b"
+        assert definition_b.algorithm_specification.training_image == "b-image:latest"
+        assert definition_b.tuning_objective.metric_name == "acc_b"
+        assert definition_b.hyper_parameter_ranges.integer_parameter_ranges[0].name == (
+            "batch_size"
+        )
+        assert definition_b.static_hyper_parameters == {
+            "learning_rate": "0.1",
+            "optimizer": "adam",
+        }
+        assert definition_b.algorithm_specification.metric_definitions[0].name == "acc_b"
+
+        # The objective and ranges live in each definition, not in the tuning job config.
+        config = serialize(request["hyper_parameter_tuning_job_config"])
+        assert "HyperParameterTuningJobObjective" not in config
+        assert "ParameterRanges" not in config
+
+    def test_create_routes_inputs_to_each_definition(self):
+        """Test per-trainer ``inputs`` reach the matching definition."""
+        request = self._tune(
+            self._create_multi_trainer_tuner(),
+            inputs={"a": "s3://bucket/data-a", "b": "s3://bucket/data-b"},
+        )
+
+        definition_a, definition_b = request["training_job_definitions"]
+        assert definition_a.input_data_config[0].data_source.s3_data_source.s3_uri == (
+            "s3://bucket/data-a"
+        )
+        assert definition_b.input_data_config[0].data_source.s3_data_source.s3_uri == (
+            "s3://bucket/data-b"
+        )
+
+    def test_model_trainer_name_sends_single_named_definition(self):
+        """Test a tuner built with ``model_trainer_name`` sends one named definition."""
+        tuner = HyperparameterTuner(
+            model_trainer=self._create_trainer("a"),
+            model_trainer_name="a",
+            objective_metric_name="accuracy",
+            hyperparameter_ranges=_create_single_hp_range(),
+        )
+
+        request = self._tune(tuner)
+
+        assert "training_job_definition" not in request
+        (definition,) = request["training_job_definitions"]
+        assert definition.definition_name == "a"
+        assert definition.tuning_objective.metric_name == "accuracy"
+
+    def test_autotune_without_ranges_omits_definition_ranges(self):
+        """Test an autotune tuner with no ranges builds a definition without ranges."""
+        from sagemaker.core.utils.utils import Unassigned
+
+        tuner = HyperparameterTuner(
+            model_trainer=self._create_trainer("a"),
+            model_trainer_name="a",
+            objective_metric_name="accuracy",
+            hyperparameter_ranges=None,
+            autotune=True,
+        )
+
+        request = self._tune(tuner)
+
+        (definition,) = request["training_job_definitions"]
+        assert isinstance(definition.hyper_parameter_ranges, Unassigned)
+        assert request["autotune"].mode == "Enabled"
+
+    def test_pipeline_session_request_has_training_job_definitions(self):
+        """Test the request intercepted by a PipelineSession carries the definitions list."""
+        from unittest.mock import Mock
+        from sagemaker.core.workflow.pipeline_context import PipelineSession
+
+        tuner = self._create_multi_trainer_tuner()
+        tuner._prepare_for_tuning(job_name="my-tuning-job")
+        pipeline_session = Mock(spec=PipelineSession)
+        tuner.model_trainer_dict["a"].sagemaker_session = pipeline_session
+
+        tuner._start_tuning_job(inputs=None)
+
+        pipeline_session._intercept_create_request.assert_called_once()
+        serialized_request = pipeline_session._intercept_create_request.call_args.args[0]
+        assert "TrainingJobDefinition" not in serialized_request
+        definitions = serialized_request["TrainingJobDefinitions"]
+        assert [d["DefinitionName"] for d in definitions] == ["a", "b"]
+        assert definitions[0]["TuningObjective"]["MetricName"] == "acc_a"
+
+    def test_single_trainer_request_is_unchanged(self):
+        """Test a tuner without ``model_trainer_name`` still sends one unnamed definition."""
+        from sagemaker.core.utils.utils import Unassigned
+
+        tuner = HyperparameterTuner(
+            model_trainer=_create_mock_model_trainer(),
+            objective_metric_name="accuracy",
+            hyperparameter_ranges=_create_single_hp_range(),
+        )
+
+        request = self._tune(tuner)
+
+        assert "training_job_definitions" not in request
+        definition = request["training_job_definition"]
+        assert isinstance(definition.definition_name, Unassigned)
+        assert isinstance(definition.tuning_objective, Unassigned)
+        assert isinstance(definition.hyper_parameter_ranges, Unassigned)
+        config = request["hyper_parameter_tuning_job_config"]
+        assert config.hyper_parameter_tuning_job_objective.metric_name == "accuracy"

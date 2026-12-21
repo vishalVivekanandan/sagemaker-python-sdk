@@ -1318,7 +1318,6 @@ class HyperparameterTuner(object):
     def _start_tuning_job(self, inputs):
         """Start a new hyperparameter tuning job using HyperParameterTuningJob."""
         tuning_job_config = self._build_tuning_job_config()
-        training_job_definition = self._build_training_job_definition(inputs)
 
         # Prepare autotune parameter
         autotune_param = None
@@ -1341,11 +1340,21 @@ class HyperparameterTuner(object):
         tuning_request = {
             "hyper_parameter_tuning_job_name": self._current_job_name,
             "hyper_parameter_tuning_job_config": tuning_job_config,
-            "training_job_definition": training_job_definition,
             "warm_start_config": self.warm_start_config,
             "tags": tag_objects,
             "autotune": autotune_param,
         }
+        if self.model_trainer is not None:
+            tuning_request["training_job_definition"] = self._build_training_job_definition(inputs)
+        else:
+            # Tuners built with create() or model_trainer_name send one definition per
+            # trainer, each with its own objective and ranges.
+            tuning_request["training_job_definitions"] = [
+                self._build_training_job_definition(
+                    inputs.get(model_trainer_name) if inputs else None, model_trainer_name
+                )
+                for model_trainer_name in sorted(self.model_trainer_dict.keys())
+            ]
 
         # Handle PipelineSession
         if isinstance(self.sagemaker_session, PipelineSession):
@@ -1433,8 +1442,12 @@ class HyperparameterTuner(object):
 
         return config
 
-    def _build_training_job_definition(self, inputs):
-        """Build the training job definition for the tuning job."""
+    def _build_training_job_definition(self, inputs, model_trainer_name=None):
+        """Build the training job definition for the tuning job.
+
+        With ``model_trainer_name``, build the named definition for that trainer in
+        ``model_trainer_dict``, for the request's ``training_job_definitions`` list.
+        """
         from sagemaker.core.shapes import (
             CheckpointConfig,
             HyperParameterTrainingJobDefinition,
@@ -1448,7 +1461,12 @@ class HyperparameterTuner(object):
         )
         from sagemaker.core.utils.utils import Unassigned
 
-        model_trainer = self.model_trainer
+        if model_trainer_name is None:
+            model_trainer = self.model_trainer
+            metric_definitions = self.metric_definitions
+        else:
+            model_trainer = self.model_trainer_dict[model_trainer_name]
+            metric_definitions = self.metric_definitions_dict.get(model_trainer_name)
 
         # Build algorithm specification - use HyperParameterAlgorithmSpecification for tuning
         algorithm_spec = HyperParameterAlgorithmSpecification(
@@ -1456,10 +1474,10 @@ class HyperparameterTuner(object):
             training_input_mode=model_trainer.training_input_mode or "File",
         )
 
-        if self.metric_definitions:
+        if metric_definitions:
             # Convert metric definitions to snake_case for v3 Pydantic models
             metric_defs_snake = []
-            for metric_def in self.metric_definitions:
+            for metric_def in metric_definitions:
                 metric_def_snake = {}
                 for key, value in metric_def.items():
                     # Convert PascalCase to snake_case
@@ -1596,6 +1614,28 @@ class HyperparameterTuner(object):
         # Include environment only when it's a dict (including empty).
         if isinstance(env, dict):
             definition_kwargs["environment"] = env
+
+        # A named definition carries its trainer's objective, ranges and static
+        # hyperparameters; the tuning job config has no objective or ranges in this mode.
+        if model_trainer_name is not None:
+            from sagemaker.core.shapes import HyperParameterTuningJobObjective, ParameterRanges
+
+            definition_kwargs["definition_name"] = model_trainer_name
+            definition_kwargs["tuning_objective"] = HyperParameterTuningJobObjective(
+                type=self.objective_type,
+                metric_name=self.objective_metric_name_dict[model_trainer_name],
+            )
+            definition_kwargs["static_hyper_parameters"] = (
+                self.static_hyperparameters_dict[model_trainer_name] or {}
+            )
+            hyperparameter_ranges = self._hyperparameter_ranges_dict[model_trainer_name]
+            if hyperparameter_ranges:
+                ranges_dict = self._prepare_parameter_ranges_for_tuning(hyperparameter_ranges)
+                definition_kwargs["hyper_parameter_ranges"] = ParameterRanges(
+                    integer_parameter_ranges=ranges_dict.get("IntegerParameterRanges", []),
+                    continuous_parameter_ranges=ranges_dict.get("ContinuousParameterRanges", []),
+                    categorical_parameter_ranges=ranges_dict.get("CategoricalParameterRanges", []),
+                )
 
         # Propagate the checkpoint and retry configuration from ModelTrainer.
         # HyperParameterTrainingJobDefinition accepts both, and dropping them means
