@@ -44,6 +44,8 @@ from sagemaker.core.shapes import (
     S3DataSource,
     Tag,
 )
+from sagemaker.core.training.configs import Networking
+from sagemaker.core.utils.utils import Unassigned
 
 # ---------------------------------------------------------------------------
 # Factory functions for creating test objects (reduces fixture duplication)
@@ -1034,6 +1036,91 @@ class TestBuildTrainingJobDefinitionVolumeKmsKey:
         # Leaving the field Unassigned keeps VolumeKmsKeyId out of the
         # serialized CreateHyperParameterTuningJob request.
         assert isinstance(definition.resource_config.volume_kms_key_id, Unassigned)
+
+
+class TestBuildTrainingJobDefinitionNetworking:
+    """``_build_training_job_definition`` must copy the ``Networking`` flags.
+
+    Only the VPC part of ``ModelTrainer.networking`` was copied, so training
+    jobs launched by the tuner ran without the network isolation and
+    inter-container traffic encryption that ``ModelTrainer.train()`` enables.
+    """
+
+    @staticmethod
+    def _tuner(trainer):
+        return HyperparameterTuner(
+            model_trainer=trainer,
+            objective_metric_name="accuracy",
+            hyperparameter_ranges=_create_single_hp_range(),
+        )
+
+    def test_enabled_flags_are_propagated(self):
+        trainer = _create_mock_model_trainer()
+        trainer.networking = Networking(
+            enable_network_isolation=True,
+            enable_inter_container_traffic_encryption=True,
+        )
+
+        definition = self._tuner(trainer)._build_training_job_definition(None)
+
+        assert definition.enable_network_isolation is True
+        assert definition.enable_inter_container_traffic_encryption is True
+
+    def test_disabled_flags_are_propagated(self):
+        trainer = _create_mock_model_trainer()
+        trainer.networking = Networking(
+            enable_network_isolation=False,
+            enable_inter_container_traffic_encryption=False,
+        )
+
+        definition = self._tuner(trainer)._build_training_job_definition(None)
+
+        assert definition.enable_network_isolation is False
+        assert definition.enable_inter_container_traffic_encryption is False
+
+    def test_vpc_config_is_still_propagated(self):
+        trainer = _create_mock_model_trainer()
+        trainer.networking = Networking(
+            subnets=["subnet-12345678"],
+            security_group_ids=["sg-12345678"],
+            enable_network_isolation=True,
+            enable_inter_container_traffic_encryption=True,
+        )
+
+        definition = self._tuner(trainer)._build_training_job_definition(None)
+
+        assert definition.vpc_config.subnets == ["subnet-12345678"]
+        assert definition.vpc_config.security_group_ids == ["sg-12345678"]
+        assert definition.enable_network_isolation is True
+        assert definition.enable_inter_container_traffic_encryption is True
+
+    def test_unset_flags_stay_unassigned(self):
+        trainer = _create_mock_model_trainer()
+        trainer.networking = Networking(subnets=["subnet-12345678"])
+
+        definition = self._tuner(trainer)._build_training_job_definition(None)
+
+        assert isinstance(definition.enable_network_isolation, Unassigned)
+        assert isinstance(definition.enable_inter_container_traffic_encryption, Unassigned)
+
+    def test_no_networking_leaves_flags_unassigned(self):
+        trainer = _create_mock_model_trainer()
+        trainer.networking = None
+
+        definition = self._tuner(trainer)._build_training_job_definition(None)
+
+        assert isinstance(definition.enable_network_isolation, Unassigned)
+        assert isinstance(definition.enable_inter_container_traffic_encryption, Unassigned)
+
+    def test_non_bool_flags_are_ignored(self):
+        # The default mock trainer's networking is a bare MagicMock, whose
+        # attributes are MagicMocks rather than booleans.
+        trainer = _create_mock_model_trainer()
+
+        definition = self._tuner(trainer)._build_training_job_definition(None)
+
+        assert isinstance(definition.enable_network_isolation, Unassigned)
+        assert isinstance(definition.enable_inter_container_traffic_encryption, Unassigned)
 
 
 class TestHyperparameterTunerTagInheritance:

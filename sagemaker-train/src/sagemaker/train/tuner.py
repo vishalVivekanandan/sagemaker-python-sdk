@@ -1611,10 +1611,18 @@ class HyperparameterTuner(object):
         if isinstance(retry_strategy, RetryStrategy):
             definition_kwargs["retry_strategy"] = retry_strategy
 
+        # Propagate the Networking flags that ModelTrainer.train() sends, so tuned
+        # training jobs keep network isolation and inter-container traffic encryption.
+        # Only booleans are copied; None (not set) leaves the field out of the request.
+        networking = getattr(model_trainer, "networking", None)
+        for flag in ("enable_network_isolation", "enable_inter_container_traffic_encryption"):
+            value = getattr(networking, flag, None)
+            if isinstance(value, bool):
+                definition_kwargs[flag] = value
+
         definition = HyperParameterTrainingJobDefinition(**definition_kwargs)
 
         # Pass through VPC config from model_trainer
-        networking = getattr(model_trainer, "networking", None)
         if networking and hasattr(networking, "_to_vpc_config"):
             try:
                 vpc_config = networking._to_vpc_config()
