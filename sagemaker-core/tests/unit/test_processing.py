@@ -222,6 +222,33 @@ class TestProcessorNormalizeOutputs:
             result = processor._normalize_outputs(outputs)
             assert len(result) == 1
 
+    def test_normalize_outputs_with_feature_store_output(self, mock_session):
+        from sagemaker.core.shapes import ProcessingFeatureStoreOutput
+
+        processor = Processor(
+            role="arn:aws:iam::123456789012:role/SageMakerRole",
+            image_uri="test-image:latest",
+            instance_count=1,
+            instance_type="ml.m5.xlarge",
+            sagemaker_session=mock_session,
+        )
+        processor._current_job_name = "test-job"
+
+        feature_store_output = ProcessingFeatureStoreOutput(feature_group_name="my-fg")
+        outputs = [
+            ProcessingOutput(
+                output_name="features",
+                feature_store_output=feature_store_output,
+                app_managed=True,
+            )
+        ]
+
+        result = processor._normalize_outputs(outputs)
+
+        assert len(result) == 1
+        assert result[0].output_name == "features"
+        assert result[0].feature_store_output == feature_store_output
+
     def test_normalize_outputs_invalid_type(self, mock_session):
         processor = Processor(
             role="arn:aws:iam::123456789012:role/SageMakerRole",
@@ -955,6 +982,110 @@ class TestHelperFunctions:
         assert result["OutputName"] == "results"
         assert result["S3Output"]["S3Uri"] == "s3://bucket/output"
 
+    def test_processing_input_to_request_dict_with_athena_dataset_definition(self):
+        from sagemaker.core.shapes import DatasetDefinition, AthenaDatasetDefinition
+
+        dataset_def = DatasetDefinition(
+            local_path="/opt/ml/processing/input/athena",
+            data_distribution_type="FullyReplicated",
+            input_mode="File",
+            athena_dataset_definition=AthenaDatasetDefinition(
+                catalog="AwsDataCatalog",
+                database="database",
+                query_string="SELECT * FROM table",
+                output_s3_uri="s3://bucket/athena",
+                output_format="PARQUET",
+            ),
+        )
+        processing_input = ProcessingInput(input_name="athena", dataset_definition=dataset_def)
+
+        result = _processing_input_to_request_dict(processing_input)
+
+        assert result["InputName"] == "athena"
+        assert "S3Input" not in result
+        assert result["DatasetDefinition"] == {
+            "LocalPath": "/opt/ml/processing/input/athena",
+            "DataDistributionType": "FullyReplicated",
+            "InputMode": "File",
+            "AthenaDatasetDefinition": {
+                "Catalog": "AwsDataCatalog",
+                "Database": "database",
+                "QueryString": "SELECT * FROM table",
+                "OutputS3Uri": "s3://bucket/athena",
+                "OutputFormat": "PARQUET",
+            },
+        }
+
+    def test_processing_input_to_request_dict_with_redshift_dataset_definition(self):
+        from sagemaker.core.shapes import DatasetDefinition, RedshiftDatasetDefinition
+
+        dataset_def = DatasetDefinition(
+            local_path="/opt/ml/processing/input/redshift",
+            redshift_dataset_definition=RedshiftDatasetDefinition(
+                cluster_id="cluster",
+                database="database",
+                db_user="user",
+                query_string="SELECT * FROM table",
+                cluster_role_arn="arn:aws:iam::123456789012:role/RedshiftRole",
+                output_s3_uri="s3://bucket/redshift",
+                output_format="CSV",
+            ),
+        )
+        processing_input = ProcessingInput(input_name="redshift", dataset_definition=dataset_def)
+
+        result = _processing_input_to_request_dict(processing_input)
+
+        assert result["InputName"] == "redshift"
+        assert result["DatasetDefinition"] == {
+            "LocalPath": "/opt/ml/processing/input/redshift",
+            "RedshiftDatasetDefinition": {
+                "ClusterId": "cluster",
+                "Database": "database",
+                "DbUser": "user",
+                "QueryString": "SELECT * FROM table",
+                "ClusterRoleArn": "arn:aws:iam::123456789012:role/RedshiftRole",
+                "OutputS3Uri": "s3://bucket/redshift",
+                "OutputFormat": "CSV",
+            },
+        }
+
+    def test_processing_input_to_request_dict_keeps_pipeline_variable_query(self):
+        from sagemaker.core.shapes import DatasetDefinition, AthenaDatasetDefinition
+        from sagemaker.core.workflow.parameters import ParameterString
+
+        query = ParameterString(name="Query", default_value="SELECT 1")
+        dataset_def = DatasetDefinition(
+            local_path="/opt/ml/processing/input/athena",
+            athena_dataset_definition=AthenaDatasetDefinition(
+                catalog="AwsDataCatalog",
+                database="database",
+                query_string=query,
+                output_s3_uri="s3://bucket/athena",
+                output_format="PARQUET",
+            ),
+        )
+        processing_input = ProcessingInput(input_name="athena", dataset_definition=dataset_def)
+
+        result = _processing_input_to_request_dict(processing_input)
+
+        assert result["DatasetDefinition"]["AthenaDatasetDefinition"]["QueryString"] is query
+
+    def test_processing_output_to_request_dict_with_feature_store_output(self):
+        from sagemaker.core.shapes import ProcessingFeatureStoreOutput
+
+        processing_output = ProcessingOutput(
+            output_name="features",
+            feature_store_output=ProcessingFeatureStoreOutput(feature_group_name="my-fg"),
+            app_managed=True,
+        )
+
+        result = _processing_output_to_request_dict(processing_output)
+
+        assert result["OutputName"] == "features"
+        assert result["AppManaged"] is True
+        assert "S3Output" not in result
+        assert result["FeatureStoreOutput"] == {"FeatureGroupName": "my-fg"}
+
     def test_get_process_request_minimal(self):
         result = _get_process_request(
             inputs=[],
@@ -1085,6 +1216,63 @@ class TestProcessorStartNewWithSubmit:
             with patch("sagemaker.core.processing.serialize", return_value={}):
                 with pytest.raises(Exception, match="API Error"):
                     processor._start_new([], [], None)
+
+    def test_run_sends_dataset_definition_with_config_defaults(self, mock_session):
+        from sagemaker.core.shapes import DatasetDefinition, AthenaDatasetDefinition
+
+        mock_session.local_mode = False
+        mock_session.sagemaker_config = {
+            "SchemaVersion": "1.0",
+            "SageMaker": {
+                "ProcessingJob": {
+                    "ProcessingInputs": [
+                        {
+                            "DatasetDefinition": {
+                                "AthenaDatasetDefinition": {
+                                    "KmsKeyId": "arn:aws:kms:us-west-2:123456789012:key/config"
+                                }
+                            }
+                        }
+                    ]
+                }
+            },
+        }
+        mock_session._intercept_create_request = Mock()
+        processor = Processor(
+            role="arn:aws:iam::123456789012:role/SageMakerRole",
+            image_uri="test-image:latest",
+            instance_count=1,
+            instance_type="ml.m5.xlarge",
+            sagemaker_session=mock_session,
+        )
+        dataset_def = DatasetDefinition(
+            local_path="/opt/ml/processing/input/athena",
+            athena_dataset_definition=AthenaDatasetDefinition(
+                catalog="AwsDataCatalog",
+                database="database",
+                query_string="SELECT * FROM table",
+                output_s3_uri="s3://bucket/athena",
+                output_format="PARQUET",
+            ),
+        )
+        inputs = [ProcessingInput(input_name="athena", dataset_definition=dataset_def)]
+
+        with patch("sagemaker.core.processing.ProcessingJob"):
+            processor.run(inputs=inputs, wait=False, logs=False)
+
+        request = mock_session._intercept_create_request.call_args[0][0]
+        assert request["ProcessingInputs"][0]["InputName"] == "athena"
+        assert request["ProcessingInputs"][0]["DatasetDefinition"] == {
+            "LocalPath": "/opt/ml/processing/input/athena",
+            "AthenaDatasetDefinition": {
+                "Catalog": "AwsDataCatalog",
+                "Database": "database",
+                "QueryString": "SELECT * FROM table",
+                "OutputS3Uri": "s3://bucket/athena",
+                "OutputFormat": "PARQUET",
+                "KmsKeyId": "arn:aws:kms:us-west-2:123456789012:key/config",
+            },
+        }
 
 
 class TestScriptProcessorRun:

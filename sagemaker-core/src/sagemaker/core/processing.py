@@ -566,7 +566,7 @@ class Processor(object):
                 # Generate a name for the ProcessingOutput if it doesn't have one.
                 if output.output_name is None:
                     output.output_name = "output-{}".format(count)
-                if output.s3_output and is_pipeline_variable(output.s3_output.s3_uri):
+                if not output.s3_output or is_pipeline_variable(output.s3_output.s3_uri):
                     normalized_outputs.append(output)
                     continue
                 # If the output's s3_uri is not an s3_uri, create one.
@@ -1818,6 +1818,9 @@ def _processing_input_to_request_dict(processing_input):
             "S3CompressionType": processing_input.s3_input.s3_compression_type or "None",
         }
 
+    if processing_input.dataset_definition:
+        request_dict["DatasetDefinition"] = serialize(processing_input.dataset_definition)
+
     return request_dict
 
 
@@ -1835,6 +1838,9 @@ def _processing_output_to_request_dict(processing_output):
             "LocalPath": processing_output.s3_output.local_path,
             "S3UploadMode": processing_output.s3_output.s3_upload_mode,
         }
+
+    if processing_output.feature_store_output:
+        request_dict["FeatureStoreOutput"] = serialize(processing_output.feature_store_output)
 
     return request_dict
 
