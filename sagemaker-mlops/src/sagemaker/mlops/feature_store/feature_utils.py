@@ -445,7 +445,11 @@ def create_athena_query(feature_group_name: str, session: Session):
     """
     from sagemaker.mlops.feature_store.athena_query import AthenaQuery
 
-    fg = CoreFeatureGroup.get(feature_group_name=feature_group_name)
+    fg = CoreFeatureGroup.get(
+        feature_group_name=feature_group_name,
+        session=session.boto_session,
+        region=session.boto_region_name,
+    )
 
     if not fg.offline_store_config or not fg.offline_store_config.data_catalog_config:
         raise RuntimeError("No metastore is configured with this feature group.")
@@ -813,9 +817,7 @@ def get_feature_group_as_dataframe(
     msg = f"Feature Group used: {feature_group_name}"
     logger.info(msg)
 
-    fg = FeatureGroup(name=feature_group_name, sagemaker_session=sagemaker_session)
-
-    sample_query = fg.athena_query()
+    sample_query = create_athena_query(feature_group_name, sagemaker_session)
     query_string = re.sub(r"#\{(table)\}", sample_query.table_name, query)
 
     msg = f"Running query:\n\t{sample_query} \n\n\t-> Save on bucket {athena_bucket}\n"
@@ -845,11 +847,11 @@ def prepare_fg_from_dataframe_or_file(
     verbose: bool = False,
     **kwargs,
 ) -> FeatureGroup:
-    """Prepares a dataframe to create a :class:`sagemaker.feature_store.feature_group.FeatureGroup`
+    """Prepares a dataframe to create a :class:`sagemaker.core.resources.FeatureGroup`
 
     Description:
         Function to prepare a :class:`pandas.DataFrame` read from a path to a csv file or pass it
-        directly to create a :class:`sagemaker.feature_store.feature_group.FeatureGroup`.
+        directly to create a :class:`sagemaker.core.resources.FeatureGroup`.
         The path to the file needs proper dtypes, feature names and mandatory features (record_id,
         event_id).
         It needs the :class:`sagemaker.session.Session` linked to a role
@@ -879,8 +881,20 @@ def prepare_fg_from_dataframe_or_file(
                     https://pandas.pydata.org/pandas-docs/stable/reference/api/pandas.read_csv.html
 
     Returns:
-        :class:`sagemaker.feature_store.feature_group.FeatureGroup`:
-            FG prepared with all the methods and definitions properly defined
+        :class:`sagemaker.core.resources.FeatureGroup`: a FeatureGroup that is not created yet,
+            with the feature group name, record identifier, event time feature and feature
+            definitions set. Create it with ``FeatureGroup.create``, adding the store
+            configuration and role, e.g.:
+
+            >>> fg = prepare_fg_from_dataframe_or_file(df, "my-feature-group", session=session)
+            >>> FeatureGroup.create(
+            >>>     feature_group_name=fg.feature_group_name,
+            >>>     record_identifier_feature_name=fg.record_identifier_feature_name,
+            >>>     event_time_feature_name=fg.event_time_feature_name,
+            >>>     feature_definitions=fg.feature_definitions,
+            >>>     online_store_config=OnlineStoreConfig(enable_online_store=True),
+            >>>     role_arn=role_arn,
+            >>> )
     """
 
     logger.setLevel(logging.WARNING)
@@ -953,11 +967,12 @@ def prepare_fg_from_dataframe_or_file(
         current_time_sec = int(time.time() + 0.5)
         data[event_id] = Series([current_time_sec] * lg_id, dtype="float64")
 
-    feature_group = FeatureGroup(name=feature_group_name, sagemaker_session=sagemaker_session)
-
-    feature_group.load_feature_definitions(data_frame=data)
-
-    return feature_group
+    return FeatureGroup(
+        feature_group_name=feature_group_name,
+        record_identifier_feature_name=record_id,
+        event_time_feature_name=event_id,
+        feature_definitions=load_feature_definitions_from_dataframe(data),
+    )
 
 
 def _format_column_names(data: pandas.DataFrame) -> pandas.DataFrame:

@@ -204,6 +204,21 @@ class TestCreateAthenaQuery:
         with pytest.raises(RuntimeError, match="No metastore"):
             create_athena_query("my-fg", session)
 
+    @patch("sagemaker.mlops.feature_store.feature_utils.CoreFeatureGroup")
+    def test_describes_feature_group_with_session_credentials_and_region(self, mock_fg_class):
+        mock_fg = MagicMock()
+        mock_fg.offline_store_config.data_catalog_config.disable_glue_table_creation = False
+        mock_fg_class.get.return_value = mock_fg
+
+        session = Mock()
+        create_athena_query("my-fg", session)
+
+        mock_fg_class.get.assert_called_once_with(
+            feature_group_name="my-fg",
+            session=session.boto_session,
+            region=session.boto_region_name,
+        )
+
 
 class TestIngestDataframe:
     @patch("sagemaker.mlops.feature_store.feature_utils.IngestionManagerPandas")
@@ -338,16 +353,14 @@ class TestGetSessionFromRole:
 
 
 class TestGetFeatureGroupAsDataframe:
-    @patch("sagemaker.mlops.feature_store.feature_utils.FeatureGroup")
+    @patch("sagemaker.mlops.feature_store.feature_utils.create_athena_query")
     @patch("sagemaker.mlops.feature_store.feature_utils.get_session_from_role")
-    def test_with_session_provided(self, mock_get_session, mock_fg_class):
+    def test_with_session_provided(self, mock_get_session, mock_create_athena_query):
         mock_session = MagicMock()
-        mock_fg = MagicMock()
         mock_athena_query = MagicMock()
         mock_athena_query.table_name = "my_table"
         mock_athena_query.as_dataframe.return_value = pd.DataFrame({"id": [1, 2]})
-        mock_fg.athena_query.return_value = mock_athena_query
-        mock_fg_class.return_value = mock_fg
+        mock_create_athena_query.return_value = mock_athena_query
 
         from sagemaker.mlops.feature_store.feature_utils import get_feature_group_as_dataframe
 
@@ -359,23 +372,21 @@ class TestGetFeatureGroupAsDataframe:
             verbose=False,
         )
 
-        mock_fg_class.assert_called_once_with(name="test-fg", sagemaker_session=mock_session)
+        mock_create_athena_query.assert_called_once_with("test-fg", mock_session)
         mock_get_session.assert_not_called()
         mock_athena_query.run.assert_called_once()
         mock_athena_query.wait.assert_called_once()
         assert len(result) == 2
 
-    @patch("sagemaker.mlops.feature_store.feature_utils.FeatureGroup")
+    @patch("sagemaker.mlops.feature_store.feature_utils.create_athena_query")
     @patch("sagemaker.mlops.feature_store.feature_utils.get_session_from_role")
-    def test_with_region_provided(self, mock_get_session, mock_fg_class):
+    def test_with_region_provided(self, mock_get_session, mock_create_athena_query):
         mock_session = MagicMock()
         mock_get_session.return_value = mock_session
-        mock_fg = MagicMock()
         mock_athena_query = MagicMock()
         mock_athena_query.table_name = "my_table"
         mock_athena_query.as_dataframe.return_value = pd.DataFrame({"id": [1]})
-        mock_fg.athena_query.return_value = mock_athena_query
-        mock_fg_class.return_value = mock_fg
+        mock_create_athena_query.return_value = mock_athena_query
 
         from sagemaker.mlops.feature_store.feature_utils import get_feature_group_as_dataframe
 
@@ -389,17 +400,15 @@ class TestGetFeatureGroupAsDataframe:
         mock_get_session.assert_called_once_with(region="us-east-1", assume_role=None)
         assert len(result) == 1
 
-    @patch("sagemaker.mlops.feature_store.feature_utils.FeatureGroup")
+    @patch("sagemaker.mlops.feature_store.feature_utils.create_athena_query")
     @patch("sagemaker.mlops.feature_store.feature_utils.get_session_from_role")
-    def test_with_region_and_role(self, mock_get_session, mock_fg_class):
+    def test_with_region_and_role(self, mock_get_session, mock_create_athena_query):
         mock_session = MagicMock()
         mock_get_session.return_value = mock_session
-        mock_fg = MagicMock()
         mock_athena_query = MagicMock()
         mock_athena_query.table_name = "my_table"
         mock_athena_query.as_dataframe.return_value = pd.DataFrame({"id": [1]})
-        mock_fg.athena_query.return_value = mock_athena_query
-        mock_fg_class.return_value = mock_fg
+        mock_create_athena_query.return_value = mock_athena_query
 
         from sagemaker.mlops.feature_store.feature_utils import get_feature_group_as_dataframe
 
@@ -440,17 +449,15 @@ class TestGetFeatureGroupAsDataframe:
                 event_time_feature_name=None,
             )
 
-    @patch("sagemaker.mlops.feature_store.feature_utils.FeatureGroup")
-    def test_with_latest_ingestion_and_event_time(self, mock_fg_class):
+    @patch("sagemaker.mlops.feature_store.feature_utils.create_athena_query")
+    def test_with_latest_ingestion_and_event_time(self, mock_create_athena_query):
         mock_session = MagicMock()
-        mock_fg = MagicMock()
         mock_athena_query = MagicMock()
         mock_athena_query.table_name = "my_table"
         mock_athena_query.as_dataframe.return_value = pd.DataFrame(
             {"id": [1, 2], "event_time": [123, 123]}
         )
-        mock_fg.athena_query.return_value = mock_athena_query
-        mock_fg_class.return_value = mock_fg
+        mock_create_athena_query.return_value = mock_athena_query
 
         from sagemaker.mlops.feature_store.feature_utils import get_feature_group_as_dataframe
 
@@ -468,15 +475,13 @@ class TestGetFeatureGroupAsDataframe:
         assert "event_time=(SELECT MAX(event_time)" in query_string
         assert len(result) == 2
 
-    @patch("sagemaker.mlops.feature_store.feature_utils.FeatureGroup")
-    def test_custom_query_with_table_placeholder(self, mock_fg_class):
+    @patch("sagemaker.mlops.feature_store.feature_utils.create_athena_query")
+    def test_custom_query_with_table_placeholder(self, mock_create_athena_query):
         mock_session = MagicMock()
-        mock_fg = MagicMock()
         mock_athena_query = MagicMock()
         mock_athena_query.table_name = "actual_table_name"
         mock_athena_query.as_dataframe.return_value = pd.DataFrame({"id": [1]})
-        mock_fg.athena_query.return_value = mock_athena_query
-        mock_fg_class.return_value = mock_fg
+        mock_create_athena_query.return_value = mock_athena_query
 
         from sagemaker.mlops.feature_store.feature_utils import get_feature_group_as_dataframe
 
@@ -494,15 +499,13 @@ class TestGetFeatureGroupAsDataframe:
         assert "#{table}" not in query_string
         assert query_string.endswith(";")
 
-    @patch("sagemaker.mlops.feature_store.feature_utils.FeatureGroup")
-    def test_verbose_logging(self, mock_fg_class):
+    @patch("sagemaker.mlops.feature_store.feature_utils.create_athena_query")
+    def test_verbose_logging(self, mock_create_athena_query):
         mock_session = MagicMock()
-        mock_fg = MagicMock()
         mock_athena_query = MagicMock()
         mock_athena_query.table_name = "my_table"
         mock_athena_query.as_dataframe.return_value = pd.DataFrame({"id": [1]})
-        mock_fg.athena_query.return_value = mock_athena_query
-        mock_fg_class.return_value = mock_fg
+        mock_create_athena_query.return_value = mock_athena_query
 
         from sagemaker.mlops.feature_store.feature_utils import get_feature_group_as_dataframe
         import logging
@@ -519,15 +522,13 @@ class TestGetFeatureGroupAsDataframe:
             mock_logger.setLevel.assert_called_with(logging.INFO)
             assert mock_logger.info.call_count >= 1
 
-    @patch("sagemaker.mlops.feature_store.feature_utils.FeatureGroup")
-    def test_silent_mode(self, mock_fg_class):
+    @patch("sagemaker.mlops.feature_store.feature_utils.create_athena_query")
+    def test_silent_mode(self, mock_create_athena_query):
         mock_session = MagicMock()
-        mock_fg = MagicMock()
         mock_athena_query = MagicMock()
         mock_athena_query.table_name = "my_table"
         mock_athena_query.as_dataframe.return_value = pd.DataFrame({"id": [1]})
-        mock_fg.athena_query.return_value = mock_athena_query
-        mock_fg_class.return_value = mock_fg
+        mock_create_athena_query.return_value = mock_athena_query
 
         from sagemaker.mlops.feature_store.feature_utils import get_feature_group_as_dataframe
         import logging
@@ -543,15 +544,13 @@ class TestGetFeatureGroupAsDataframe:
 
             mock_logger.setLevel.assert_called_with(logging.WARNING)
 
-    @patch("sagemaker.mlops.feature_store.feature_utils.FeatureGroup")
-    def test_passes_kwargs_to_as_dataframe(self, mock_fg_class):
+    @patch("sagemaker.mlops.feature_store.feature_utils.create_athena_query")
+    def test_passes_kwargs_to_as_dataframe(self, mock_create_athena_query):
         mock_session = MagicMock()
-        mock_fg = MagicMock()
         mock_athena_query = MagicMock()
         mock_athena_query.table_name = "my_table"
         mock_athena_query.as_dataframe.return_value = pd.DataFrame({"id": [1]})
-        mock_fg.athena_query.return_value = mock_athena_query
-        mock_fg_class.return_value = mock_fg
+        mock_create_athena_query.return_value = mock_athena_query
 
         from sagemaker.mlops.feature_store.feature_utils import get_feature_group_as_dataframe
 
@@ -567,6 +566,50 @@ class TestGetFeatureGroupAsDataframe:
         mock_athena_query.as_dataframe.assert_called_once_with(
             dtype={"id": "int32"}, na_values=["NA"]
         )
+
+    @patch("sagemaker.mlops.feature_store.athena_query.AthenaQuery")
+    @patch("sagemaker.mlops.feature_store.feature_utils.CoreFeatureGroup")
+    def test_queries_offline_store_table_of_v3_feature_group(
+        self, mock_core_fg_class, mock_athena_query_class
+    ):
+        """The table is resolved with FeatureGroup.get, not the v2 FeatureGroup API."""
+        mock_session = MagicMock()
+        catalog_config = mock_core_fg_class.get.return_value.offline_store_config
+        catalog_config.data_catalog_config.database = "sagemaker_featurestore"
+        catalog_config.data_catalog_config.table_name = "test_fg_1700000000"
+        catalog_config.data_catalog_config.disable_glue_table_creation = False
+        mock_athena_query = mock_athena_query_class.return_value
+        mock_athena_query.table_name = "test_fg_1700000000"
+        mock_athena_query.as_dataframe.return_value = pd.DataFrame({"id": [1, 2]})
+
+        from sagemaker.mlops.feature_store.feature_utils import get_feature_group_as_dataframe
+
+        result = get_feature_group_as_dataframe(
+            feature_group_name="test-fg",
+            athena_bucket="s3://bucket/path",
+            session=mock_session,
+            latest_ingestion=False,
+            verbose=False,
+        )
+
+        mock_core_fg_class.get.assert_called_once_with(
+            feature_group_name="test-fg",
+            session=mock_session.boto_session,
+            region=mock_session.boto_region_name,
+        )
+        mock_athena_query_class.assert_called_once_with(
+            catalog="AwsDataCatalog",
+            database="sagemaker_featurestore",
+            table_name="test_fg_1700000000",
+            sagemaker_session=mock_session,
+        )
+        mock_athena_query.run.assert_called_once_with(
+            query_string='SELECT * FROM "sagemaker_featurestore"."test_fg_1700000000"\n'
+            "                    WHERE is_deleted=False ;",
+            output_location="s3://bucket/path",
+        )
+        mock_athena_query.wait.assert_called_once()
+        assert result.equals(pd.DataFrame({"id": [1, 2]}))
 
 
 class TestPrepareFgFromDataframeOrFile:
@@ -692,9 +735,11 @@ class TestPrepareFgFromDataframeOrFile:
         assert kwargs["sagemaker_session"] is mock_session
 
         # The downloaded bytes, not the URI, must be what got parsed.
-        loaded = mock_fg.load_feature_definitions.call_args.kwargs["data_frame"]
-        assert list(loaded["id"]) == [1, 2]
-        assert list(loaded["value"]) == [1.1, 2.2]
+        definitions = mock_fg_class.call_args.kwargs["feature_definitions"]
+        assert [(d.feature_name, d.feature_type) for d in definitions[:2]] == [
+            ("id", "Integral"),
+            ("value", "Fractional"),
+        ]
 
     @patch("sagemaker.mlops.feature_store.feature_utils.FeatureGroup")
     @patch("sagemaker.mlops.feature_store.feature_utils.S3Downloader")
@@ -718,9 +763,11 @@ class TestPrepareFgFromDataframeOrFile:
             record_id="id",
         )
 
-        loaded = mock_fg.load_feature_definitions.call_args.kwargs["data_frame"]
-        assert list(loaded["id"]) == [1, 2]
-        assert list(loaded["value"]) == [1.1, 2.2]
+        definitions = mock_fg_class.call_args.kwargs["feature_definitions"]
+        assert [(d.feature_name, d.feature_type) for d in definitions[:2]] == [
+            ("id", "Integral"),
+            ("value", "Fractional"),
+        ]
 
     @patch("sagemaker.mlops.feature_store.feature_utils.FeatureGroup")
     @patch("sagemaker.mlops.feature_store.feature_utils.S3Downloader")
@@ -753,8 +800,8 @@ class TestPrepareFgFromDataframeOrFile:
         assert "will be ignored" in caplog.text
 
         # The read still succeeds rather than raising the pandas ValueError.
-        loaded = mock_fg.load_feature_definitions.call_args.kwargs["data_frame"]
-        assert list(loaded["id"]) == [1, 2]
+        definitions = mock_fg_class.call_args.kwargs["feature_definitions"]
+        assert [d.feature_name for d in definitions[:2]] == ["id", "value"]
 
     @patch("sagemaker.mlops.feature_store.feature_utils.FeatureGroup")
     @patch("sagemaker.mlops.feature_store.feature_utils.S3Downloader")
@@ -799,8 +846,8 @@ class TestPrepareFgFromDataframeOrFile:
             compression="gzip",
         )
 
-        loaded = mock_fg.load_feature_definitions.call_args.kwargs["data_frame"]
-        assert list(loaded["id"]) == [1]
+        definitions = mock_fg_class.call_args.kwargs["feature_definitions"]
+        assert [(d.feature_name, d.feature_type) for d in definitions[:1]] == [("id", "Integral")]
 
     @patch("sagemaker.mlops.feature_store.feature_utils.FeatureGroup")
     @patch("sagemaker.mlops.feature_store.feature_utils.S3Downloader")
@@ -1070,7 +1117,45 @@ class TestPrepareFgFromDataframeOrFile:
             session=mock_session,
         )
 
-        mock_fg.load_feature_definitions.assert_called_once()
+        mock_fg_class.assert_called_once()
+        assert [d.feature_name for d in mock_fg_class.call_args.kwargs["feature_definitions"]] == [
+            "id",
+            "record_id",
+            "data_as_of_date",
+        ]
+
+    def test_returns_v3_feature_group_with_definitions(self):
+        """Without FeatureGroup patched, a v3 FeatureGroup with the schema is returned."""
+        from sagemaker.core.resources import FeatureGroup as V3FeatureGroup
+        from sagemaker.mlops.feature_store.feature_utils import prepare_fg_from_dataframe_or_file
+
+        df = pd.DataFrame(
+            {
+                "id": [1, 2],
+                "value": [1.1, 2.2],
+                "name": ["a", "b"],
+                "event_time": [1700000000.0, 1700000000.0],
+            }
+        )
+
+        result = prepare_fg_from_dataframe_or_file(
+            dataframe_or_path=df,
+            feature_group_name="test-fg",
+            session=MagicMock(),
+            record_id="id",
+            event_id="event_time",
+        )
+
+        assert isinstance(result, V3FeatureGroup)
+        assert result.feature_group_name == "test-fg"
+        assert result.record_identifier_feature_name == "id"
+        assert result.event_time_feature_name == "event_time"
+        assert [(d.feature_name, d.feature_type) for d in result.feature_definitions] == [
+            ("id", "Integral"),
+            ("value", "Fractional"),
+            ("name", "String"),
+            ("event_time", "Fractional"),
+        ]
 
 
 class TestUpdateRecord:
