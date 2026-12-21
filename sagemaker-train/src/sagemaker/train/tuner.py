@@ -1439,6 +1439,7 @@ class HyperparameterTuner(object):
             CheckpointConfig,
             HyperParameterTrainingJobDefinition,
             HyperParameterAlgorithmSpecification,
+            HyperParameterTuningResourceConfig,
             OutputDataConfig,
             ResourceConfig,
             RetryStrategy,
@@ -1554,6 +1555,18 @@ class HyperparameterTuner(object):
             ),
         )
 
+        # Instance configs set by override_resource_config() replace the trainer's
+        # Compute. Dict mode (instance_configs_dict) is not handled here yet. None or an
+        # empty list means no override.
+        instance_configs = self.instance_configs
+        hpt_resource_config = None
+        if instance_configs:
+            # The API takes either ResourceConfig or HyperParameterTuningResourceConfig,
+            # and no instance type, count or volume size next to InstanceConfigs.
+            hpt_resource_config = HyperParameterTuningResourceConfig(
+                instance_configs=instance_configs
+            )
+
         # Preserve the volume KMS key configured on the ModelTrainer's compute so that
         # HPO child training jobs encrypt their storage volumes with the customer-managed
         # key. Omit the field entirely when no key is configured; leaving it Unassigned
@@ -1563,6 +1576,8 @@ class HyperparameterTuner(object):
             volume_kms_key_id = model_trainer.compute.volume_kms_key_id
             if volume_kms_key_id is not None and not isinstance(volume_kms_key_id, Unassigned):
                 resource_config.volume_kms_key_id = volume_kms_key_id
+                if hpt_resource_config is not None:
+                    hpt_resource_config.volume_kms_key_id = volume_kms_key_id
 
         # Build stopping condition
         stopping_condition = StoppingCondition()
@@ -1587,11 +1602,15 @@ class HyperparameterTuner(object):
             role_arn=model_trainer.role,
             input_data_config=input_data_config if input_data_config else None,
             output_data_config=output_config,
-            resource_config=resource_config,
             stopping_condition=stopping_condition,
             static_hyper_parameters=getattr(self, "static_hyperparameters", None) or {},
             enable_managed_spot_training=model_trainer.compute.enable_managed_spot_training,
         )
+
+        if hpt_resource_config is not None:
+            definition_kwargs["hyper_parameter_tuning_resource_config"] = hpt_resource_config
+        else:
+            definition_kwargs["resource_config"] = resource_config
 
         # Include environment only when it's a dict (including empty).
         if isinstance(env, dict):

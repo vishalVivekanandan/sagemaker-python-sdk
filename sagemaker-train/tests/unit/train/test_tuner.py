@@ -37,6 +37,7 @@ from sagemaker.core.shapes import (
     DetailedObservabilityConfig,
     HostMetrics,
     CheckpointConfig,
+    HyperParameterTuningInstanceConfig,
     HyperParameterTuningJobWarmStartConfig,
     Channel,
     DataSource,
@@ -44,6 +45,7 @@ from sagemaker.core.shapes import (
     S3DataSource,
     Tag,
 )
+from sagemaker.core.utils.utils import Unassigned
 
 # ---------------------------------------------------------------------------
 # Factory functions for creating test objects (reduces fixture duplication)
@@ -1034,6 +1036,93 @@ class TestBuildTrainingJobDefinitionVolumeKmsKey:
         # Leaving the field Unassigned keeps VolumeKmsKeyId out of the
         # serialized CreateHyperParameterTuningJob request.
         assert isinstance(definition.resource_config.volume_kms_key_id, Unassigned)
+
+
+class TestOverrideResourceConfigIsSent:
+    """``override_resource_config(instance_configs=[...])`` must reach the request.
+
+    The instance configs were stored on the tuner but never read, so the
+    definition always carried a single ``ResourceConfig`` built from the
+    trainer's ``Compute`` and the requested instance types were ignored.
+    """
+
+    @staticmethod
+    def _tuner(trainer):
+        return HyperparameterTuner(
+            model_trainer=trainer,
+            objective_metric_name="accuracy",
+            hyperparameter_ranges=_create_single_hp_range(),
+        )
+
+    @staticmethod
+    def _instance_configs():
+        return [
+            HyperParameterTuningInstanceConfig(
+                instance_type="ml.g5.xlarge", instance_count=1, volume_size_in_gb=50
+            ),
+            HyperParameterTuningInstanceConfig(
+                instance_type="ml.g5.2xlarge", instance_count=1, volume_size_in_gb=50
+            ),
+        ]
+
+    def test_instance_configs_replace_resource_config(self):
+        trainer = _create_mock_model_trainer()
+        tuner = self._tuner(trainer)
+        tuner.override_resource_config(instance_configs=self._instance_configs())
+
+        definition = tuner._build_training_job_definition(None)
+
+        hpt_resource_config = definition.hyper_parameter_tuning_resource_config
+        assert hpt_resource_config.instance_configs == self._instance_configs()
+        # The API forbids InstanceType, InstanceCount and VolumeSizeInGB next to
+        # InstanceConfigs, and ResourceConfig next to HyperParameterTuningResourceConfig.
+        assert isinstance(hpt_resource_config.instance_type, Unassigned)
+        assert isinstance(hpt_resource_config.instance_count, Unassigned)
+        assert isinstance(hpt_resource_config.volume_size_in_gb, Unassigned)
+        assert isinstance(hpt_resource_config.volume_kms_key_id, Unassigned)
+        assert isinstance(definition.resource_config, Unassigned)
+
+    def test_volume_kms_key_is_carried_over(self):
+        trainer = _create_mock_model_trainer()
+        trainer.compute.volume_kms_key_id = "1234abcd-12ab-34cd-56ef-1234567890ab"
+        tuner = self._tuner(trainer)
+        tuner.override_resource_config(instance_configs=self._instance_configs())
+
+        definition = tuner._build_training_job_definition(None)
+
+        assert definition.hyper_parameter_tuning_resource_config.volume_kms_key_id == (
+            "1234abcd-12ab-34cd-56ef-1234567890ab"
+        )
+        assert isinstance(definition.resource_config, Unassigned)
+
+    def test_no_override_keeps_resource_config(self):
+        trainer = _create_mock_model_trainer()
+
+        definition = self._tuner(trainer)._build_training_job_definition(None)
+
+        assert definition.resource_config.instance_type == "ml.m5.xlarge"
+        assert isinstance(definition.hyper_parameter_tuning_resource_config, Unassigned)
+
+    def test_override_removed_with_none_keeps_resource_config(self):
+        trainer = _create_mock_model_trainer()
+        tuner = self._tuner(trainer)
+        tuner.override_resource_config(instance_configs=self._instance_configs())
+        tuner.override_resource_config(instance_configs=None)
+
+        definition = tuner._build_training_job_definition(None)
+
+        assert definition.resource_config.instance_type == "ml.m5.xlarge"
+        assert isinstance(definition.hyper_parameter_tuning_resource_config, Unassigned)
+
+    def test_empty_override_keeps_resource_config(self):
+        trainer = _create_mock_model_trainer()
+        tuner = self._tuner(trainer)
+        tuner.override_resource_config(instance_configs=[])
+
+        definition = tuner._build_training_job_definition(None)
+
+        assert definition.resource_config.instance_type == "ml.m5.xlarge"
+        assert isinstance(definition.hyper_parameter_tuning_resource_config, Unassigned)
 
 
 class TestHyperparameterTunerTagInheritance:
