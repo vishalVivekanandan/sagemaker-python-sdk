@@ -487,7 +487,7 @@ class Processor(object):
         Raises:
             TypeError: if the inputs are not ``ProcessingInput`` objects.
         """
-        from sagemaker.core.workflow.utilities import _pipeline_config
+        from sagemaker.core.workflow.utilities import _pipeline_config, hash_files_or_dirs
 
         # Initialize a list of normalized ProcessingInput objects.
         normalized_inputs = []
@@ -518,6 +518,9 @@ class Processor(object):
                             _pipeline_config.step_name,
                             "input",
                             file_input.input_name,
+                            # Key the upload by its content so that changed local data
+                            # changes the step arguments and is not served from the cache.
+                            hash_files_or_dirs([file_input.s3_input.s3_uri]),
                         )
                     else:
                         desired_s3_uri = s3.s3_path_join(

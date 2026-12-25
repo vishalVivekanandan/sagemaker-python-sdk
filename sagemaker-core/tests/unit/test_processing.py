@@ -138,6 +138,50 @@ class TestProcessorNormalizeInputs:
                 result = processor._normalize_inputs(inputs)
                 assert len(result) == 1
 
+    def test_normalize_inputs_with_pipeline_config_keys_upload_by_content(
+        self, mock_session, tmp_path
+    ):
+        """In a pipeline, a local input is uploaded under a hash of its content.
+
+        Otherwise changed local data keeps the same S3 URI, the step arguments do not
+        change, and step caching reuses an execution that ran on the old data.
+        """
+        processor = Processor(
+            role="arn:aws:iam::123456789012:role/SageMakerRole",
+            image_uri="test-image:latest",
+            instance_count=1,
+            instance_type="ml.m5.xlarge",
+            sagemaker_session=mock_session,
+        )
+        data_dir = tmp_path / "data"
+        data_dir.mkdir()
+        (data_dir / "train.csv").write_text("1,2\n")
+
+        def normalized_uri():
+            # A new ProcessingInput each time: _normalize_inputs writes the S3 URI back to it.
+            s3_input = ProcessingS3Input(
+                s3_uri=str(data_dir),
+                local_path="/opt/ml/processing/input",
+                s3_data_type="S3Prefix",
+                s3_input_mode="File",
+            )
+            inputs = [ProcessingInput(input_name="data", s3_input=s3_input)]
+            with patch("sagemaker.core.workflow.utilities._pipeline_config") as mock_config:
+                mock_config.pipeline_name = "test-pipeline"
+                mock_config.step_name = "test-step"
+                with patch(
+                    "sagemaker.core.s3.S3Uploader.upload",
+                    side_effect=lambda local_path, desired_s3_uri, **kwargs: desired_s3_uri,
+                ):
+                    return processor._normalize_inputs(inputs)[0].s3_input.s3_uri
+
+        first = normalized_uri()
+        assert normalized_uri() == first
+
+        (data_dir / "train.csv").write_text("3,4\n")
+        assert normalized_uri() != first
+        assert first.startswith("s3://test-bucket/sagemaker/test-pipeline/test-step/input/data/")
+
     def test_normalize_inputs_invalid_type(self, mock_session):
         processor = Processor(
             role="arn:aws:iam::123456789012:role/SageMakerRole",
