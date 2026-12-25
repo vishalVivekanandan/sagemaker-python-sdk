@@ -814,6 +814,77 @@ def test_create_training_job_args_input_s3_key_prefix(
     assert f"/{DEFAULT_BASE_NAME}/input" not in uris["sm_drivers"]
 
 
+def _pipeline_compile_channel_uris(trainer):
+    """Build the training job arguments as a pipeline compile does; return channel S3 URIs."""
+    from sagemaker.core.workflow.utilities import step_compilation_context_manager
+
+    with step_compilation_context_manager(
+        pipeline_name="my-pipeline",
+        step_name="my-step",
+        sagemaker_session=trainer.sagemaker_session,
+        code_hash=None,
+        config_hash=None,
+        pipeline_definition_config=None,
+        upload_runtime_scripts=False,
+        upload_workspace=False,
+        pipeline_build_time="2026-01-01T00:00:00",
+    ):
+        args = trainer._create_training_job_args()
+    return {
+        channel.channel_name: channel.data_source.s3_data_source.s3_uri
+        for channel in args["input_data_config"]
+    }
+
+
+@patch("sagemaker.train.model_trainer.name_from_base", side_effect=["job-1", "job-2", "job-3"])
+@patch("sagemaker.train.model_trainer.ModelTrainer._resolve_staging_bucket")
+@patch("sagemaker.train.model_trainer.Session.upload_data")
+@patch("sagemaker.train.model_trainer.Session.default_bucket")
+def test_create_training_job_args_in_pipeline_keys_uploads_by_content(
+    mock_default_bucket, mock_upload_data, mock_staging, mock_name_from_base, tmp_path
+):
+    """In a pipeline, local uploads are keyed by their content, not by the job name.
+
+    The job name has a timestamp, so keying by it changed the step arguments on every
+    pipeline compile and step caching never hit.
+    """
+    mock_default_bucket.return_value = DEFAULT_BUCKET
+    mock_staging.return_value = (DEFAULT_BUCKET, None)
+    mock_upload_data.side_effect = lambda path, bucket, key_prefix, extra_args=None: (
+        f"s3://{bucket}/{key_prefix}"
+    )
+    source_dir = tmp_path / "src"
+    source_dir.mkdir()
+    (source_dir / "train.py").write_text("print('v1')\n")
+    data_file = tmp_path / "data.csv"
+    data_file.write_text("1,2\n")
+
+    trainer = ModelTrainer(
+        training_image=DEFAULT_IMAGE,
+        role=DEFAULT_ROLE,
+        source_code=SourceCode(source_dir=str(source_dir), entry_script="train.py"),
+        compute=DEFAULT_COMPUTE_CONFIG,
+        stopping_condition=DEFAULT_STOPPING_CONDITION,
+        output_data_config=DEFAULT_OUTPUT_DATA_CONFIG,
+        input_s3_key_prefix="my-pipeline",
+        input_data_config=[InputData(channel_name="train", data_source=str(data_file))],
+    )
+    first = _pipeline_compile_channel_uris(trainer)
+    second = _pipeline_compile_channel_uris(trainer)
+
+    assert set(first) == {"train", "code", "sm_drivers"}
+    assert first == second
+    assert not any("job-" in uri for uri in first.values())
+
+    (source_dir / "train.py").write_text("print('v2')\n")
+    data_file.write_text("3,4\n")
+    third = _pipeline_compile_channel_uris(trainer)
+
+    assert third["code"] != second["code"]
+    assert third["train"] != second["train"]
+    assert third["sm_drivers"] == second["sm_drivers"]
+
+
 HETEROGENEOUS_INSTANCE_GROUPS = [
     InstanceGroup(
         instance_type="ml.t3.large", instance_count=1, instance_group_name="head-instance-group"

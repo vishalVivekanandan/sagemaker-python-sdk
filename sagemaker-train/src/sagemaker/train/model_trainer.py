@@ -15,6 +15,7 @@
 from __future__ import absolute_import
 
 from enum import Enum
+import hashlib
 import os
 import json
 import re
@@ -127,6 +128,7 @@ from sagemaker.core.jumpstart.document import get_hub_content_and_document
 from sagemaker.core.jumpstart.utils import get_eula_url
 from sagemaker.train.defaults import TrainDefaults, JumpStartTrainDefaults
 from sagemaker.core.workflow.pipeline_context import PipelineSession, runnable_by_pipeline
+from sagemaker.core.workflow.utilities import _hash_dir, hash_file, load_step_compilation_context
 from sagemaker.core.helper.pipeline_variable import StrPipeVar
 
 from sagemaker.train.local.local_container import _LocalContainer
@@ -238,6 +240,10 @@ class ModelTrainer(BaseModel):
             a training job's artifacts under a custom prefix such as a pipeline name, e.g.
             ``s3://<default_bucket_path>/<input_s3_key_prefix>/<job_name>/input/``. If not
             specified, ``base_job_name`` is used as the leading prefix (unchanged behavior).
+            While a pipeline is compiled, the job name is left out and each upload goes under
+            a hash of its content instead, e.g.
+            ``s3://<default_bucket_path>/<input_s3_key_prefix>/input/code/<sha256>/``, so that
+            unchanged inputs give the same step arguments and the step cache can be used.
         source_code (Optional[SourceCode]):
             The source code configuration. This is used to configure the source code for
             running the training job.
@@ -756,7 +762,14 @@ class ModelTrainer(BaseModel):
         # Use input_s3_key_prefix (e.g. a pipeline name) as the leading key prefix when set;
         # otherwise fall back to base_job_name to preserve the default upload layout.
         input_data_key_prefix_root = self.input_s3_key_prefix or self.base_job_name
-        input_data_key_prefix = f"{input_data_key_prefix_root}/{current_training_job_name}/input"
+        if load_step_compilation_context():
+            # The job name has a timestamp, so it would change the step arguments on every
+            # pipeline compile. create_input_data_channel keys each upload by its content.
+            input_data_key_prefix = f"{input_data_key_prefix_root}/input"
+        else:
+            input_data_key_prefix = (
+                f"{input_data_key_prefix_root}/{current_training_job_name}/input"
+            )
 
         final_input_data_config = self.input_data_config.copy() if self.input_data_config else []
 
@@ -828,7 +841,14 @@ class ModelTrainer(BaseModel):
             else:
                 self._temp_code_dir = TemporaryDirectory()
             # Copy everything under container_drivers/ to a temporary directory
-            shutil.copytree(SM_DRIVERS_LOCAL_PATH, self._temp_code_dir.name, dirs_exist_ok=True)
+            # Compiled Python files are not needed in the container, and they would change the
+            # content hash that keys the upload in a pipeline.
+            shutil.copytree(
+                SM_DRIVERS_LOCAL_PATH,
+                self._temp_code_dir.name,
+                dirs_exist_ok=True,
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+            )
 
             # Copy the CodeArtifact-aware install_requirements script from sagemaker-core
             # so it's available in the container at /opt/ml/input/data/sm_drivers/scripts/
@@ -843,7 +863,12 @@ class ModelTrainer(BaseModel):
             if self.distributed:
                 distributed_driver_dir = self.distributed.driver_dir
                 driver_dir = os.path.join(self._temp_code_dir.name, "distributed_drivers")
-                shutil.copytree(distributed_driver_dir, driver_dir, dirs_exist_ok=True)
+                shutil.copytree(
+                    distributed_driver_dir,
+                    driver_dir,
+                    dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+                )
 
             # If source code is provided, create a channel for the source code
             # The source code will be mounted at /opt/ml/input/data/code in the container
@@ -1251,6 +1276,9 @@ class ModelTrainer(BaseModel):
 
                 If specified, local data will be uploaded to:
                 ``s3://<default_bucket_path>/<key_prefix>/<channel_name>/``
+
+                While a pipeline is compiled, a SHA256 hash of the uploaded content is added
+                after ``<channel_name>``.
             ignore_patterns: (Optional[List[str]]) :
                 The ignore patterns to ignore specific files/folders when uploading to S3.
                 If not specified, no files are filtered and the data source is uploaded as-is.
@@ -1330,30 +1358,32 @@ class ModelTrainer(BaseModel):
                     effective_prefix = (
                         f"{staging_prefix}/{key_prefix}" if staging_prefix else key_prefix
                     )
+                    upload_path = data_source
                     if ignore_patterns and _is_valid_path(data_source, path_type="Directory"):
                         tmp_dir = TemporaryDirectory()
-                        copied_path = os.path.join(
+                        upload_path = os.path.join(
                             tmp_dir.name, os.path.basename(os.path.normpath(data_source))
                         )
                         shutil.copytree(
                             data_source,
-                            copied_path,
+                            upload_path,
                             dirs_exist_ok=True,
                             ignore=shutil.ignore_patterns(*ignore_patterns),
                         )
-                        s3_uri = self.sagemaker_session.upload_data(
-                            path=copied_path,
-                            bucket=staging_bucket,
-                            key_prefix=effective_prefix,
-                            extra_args=upload_extra_args,
-                        )
-                    else:
-                        s3_uri = self.sagemaker_session.upload_data(
-                            path=data_source,
-                            bucket=staging_bucket,
-                            key_prefix=effective_prefix,
-                            extra_args=upload_extra_args,
-                        )
+                    if load_step_compilation_context():
+                        # Key the upload by its content so that unchanged inputs give the
+                        # same step arguments and pipeline step caching can hit.
+                        if os.path.isdir(upload_path):
+                            content_hash = _hash_dir(upload_path, hashlib.sha256()).hexdigest()
+                        else:
+                            content_hash = hash_file(upload_path)
+                        effective_prefix = f"{effective_prefix}/{content_hash}"
+                    s3_uri = self.sagemaker_session.upload_data(
+                        path=upload_path,
+                        bucket=staging_bucket,
+                        key_prefix=effective_prefix,
+                        extra_args=upload_extra_args,
+                    )
                     channel = Channel(
                         channel_name=channel_name,
                         data_source=DataSource(
